@@ -6,6 +6,7 @@ Active Wi-Fi Link Telemetry, and Fast LAN ARP/OUI Discovery for Windows 11.
 
 import subprocess
 import urllib.request
+import http.client
 import ssl
 import socket
 import ipaddress
@@ -17,8 +18,14 @@ import re
 import sys
 import statistics
 import argparse
+import threading
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 # Built-in MAC OUI Vendor Lookup Table (Common Wi-Fi APs, Mesh, Gateways, Smart Home, Client NICs)
 OUI_VENDORS = {
@@ -158,6 +165,29 @@ def lookup_oui(mac: str) -> str:
     return "Standard OUI"
 
 
+def _run_cmd_bounded(cmd: list, timeout: float = 4.0) -> tuple:
+    """
+    Execute a Windows CLI command with a hard wall-clock timeout so hung OS utilities
+    (e.g., `netsh wlan show drivers` on Windows 11 24H2 or `ping` during ARP/driver resets)
+    never stall the survey or speedtest. Returns `(returncode, stdout, stderr)`.
+    """
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return (proc.returncode, proc.stdout or "", proc.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "timeout")
+        return (-1, out, err)
+    except Exception as exc:
+        return (-1, "", str(exc))
+
+
 def get_active_wifi_interface() -> dict:
     """
     Parse `netsh wlan show interfaces` and `ipconfig` to extract active Wi-Fi connection
@@ -185,12 +215,9 @@ def get_active_wifi_interface() -> dict:
         "timestamp": datetime.now().isoformat()
     }
 
-    proc = subprocess.run(
-        ["netsh", "wlan", "show", "interfaces"],
-        capture_output=True, text=True, errors="replace"
-    )
-    if proc.returncode == 0:
-        for line in proc.stdout.splitlines():
+    rc, stdout, _ = _run_cmd_bounded(["netsh", "wlan", "show", "interfaces"], timeout=3.5)
+    if rc == 0:
+        for line in stdout.splitlines():
             l = line.strip()
             if not l or ":" not in l:
                 continue
@@ -239,14 +266,168 @@ def get_active_wifi_interface() -> dict:
         info["true_rssi_dbm"] = int((info["signal_pct"] / 2) - 100)
 
     # Extract IPv4, Subnet Mask, and Default Gateway from ipconfig for the active Wi-Fi interface
-    ip_proc = subprocess.run(["ipconfig"], capture_output=True, text=True, errors="replace")
-    if ip_proc.returncode == 0:
-        parsed_ip = _parse_ipconfig_wifi(ip_proc.stdout, info.get("interface_name", "Wi-Fi"))
+    ip_rc, ip_stdout, _ = _run_cmd_bounded(["ipconfig"], timeout=3.5)
+    if ip_rc == 0:
+        parsed_ip = _parse_ipconfig_wifi(ip_stdout, info.get("interface_name", "Wi-Fi"))
         info["ipv4"] = parsed_ip["ipv4"]
         info["subnet_mask"] = parsed_ip["subnet_mask"]
         info["gateway"] = parsed_ip["gateway"]
 
     return info
+
+
+def _infer_driver_capabilities(driver_desc: str) -> tuple:
+    """Infer supported 802.11 radio types, bands, and WPA3 support from adapter model name."""
+    d = (driver_desc or "").lower()
+    if any(k in d for k in ("wi-fi 7", "wifi 7", "802.11be", "be200", "be201", "be202", "qcn", "ncm865", "mt7925", "mt7927")):
+        return (
+            ["802.11b", "802.11g", "802.11n", "802.11a", "802.11ac", "802.11ax", "802.11be"],
+            ["2.4 GHz", "5 GHz", "6 GHz"],
+            True,
+        )
+    if any(k in d for k in ("wi-fi 6e", "wifi 6e", "6e", "ax210", "ax211", "ax411", "ax1675", "ax1690", "mt7922", "rz616", "rz608", "qca639")):
+        return (
+            ["802.11b", "802.11g", "802.11n", "802.11a", "802.11ac", "802.11ax"],
+            ["2.4 GHz", "5 GHz", "6 GHz"],
+            True,
+        )
+    if any(k in d for k in ("wi-fi 6", "wifi 6", "802.11ax", "ax200", "ax201", "ax101", "mt7921", "rtl8852", "ax")):
+        return (
+            ["802.11b", "802.11g", "802.11n", "802.11a", "802.11ac", "802.11ax"],
+            ["2.4 GHz", "5 GHz"],
+            True,
+        )
+    if any(k in d for k in ("802.11ac", "wireless-ac", "dual band", "ac ")):
+        return (
+            ["802.11b", "802.11g", "802.11n", "802.11a", "802.11ac"],
+            ["2.4 GHz", "5 GHz"],
+            False,
+        )
+    return (["802.11b", "802.11g", "802.11n"], ["2.4 GHz"], False)
+
+
+def _read_wifi_driver_from_registry(preferred_desc: str = "") -> dict:
+    """
+    Fast (<20 ms), non-blocking fallback that reads Wi-Fi NIC driver metadata directly
+    from the Windows Network Adapter Class Registry key when `netsh wlan show drivers` hangs.
+    """
+    if winreg is None:
+        return {}
+    key_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
+    candidates = []
+    pref_low = (preferred_desc or "").strip().lower()
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as root:
+            idx = 0
+            while idx < 256:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                except OSError:
+                    break
+                idx += 1
+                if not sub_name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub_name) as sk:
+                        def _q(val_name):
+                            try:
+                                return str(winreg.QueryValueEx(sk, val_name)[0]).strip()
+                            except OSError:
+                                return ""
+
+                        desc = _q("DriverDesc")
+                        if not desc:
+                            continue
+                        dl = desc.lower()
+                        if "virtual" in dl or "wi-fi direct" in dl or "hosted" in dl:
+                            continue
+                        if not any(w in dl for w in ("wi-fi", "wifi", "wireless", "802.11", "wlan")):
+                            continue
+                        rec = {
+                            "driver": desc,
+                            "provider": _q("ProviderName") or _q("Provider"),
+                            "version": _q("DriverVersion"),
+                            "date": _q("DriverDate").replace("-", "/"),
+                            "inf": _q("InfPath"),
+                        }
+                        if pref_low and dl == pref_low:
+                            return rec
+                        candidates.append(rec)
+                except OSError:
+                    continue
+    except OSError:
+        return {}
+    return candidates[0] if candidates else {}
+
+
+def collect_wlan_drivers_text(interface_name: str = "Wi-Fi", preferred_desc: str = "", netsh_timeout: float = 2.0) -> str:
+    """
+    Collect `wlan_drivers.txt` content safely. Attempts `netsh wlan show drivers` with a strict
+    `netsh_timeout`; if Windows 11 hangs or truncates output before printing `Driver :`,
+    automatically synthesizes compatible `wlan_drivers.txt` output from Windows Registry.
+    """
+    rc, out, _ = _run_cmd_bounded(["netsh", "wlan", "show", "drivers"], timeout=netsh_timeout)
+    if rc == 0 and re.search(r"^\s*Driver\s*:", out, re.IGNORECASE | re.MULTILINE):
+        return out
+
+    reg = _read_wifi_driver_from_registry(preferred_desc=preferred_desc)
+    driver_name = reg.get("driver") or preferred_desc
+    if not driver_name:
+        return out or f"\nInterface name: {interface_name}\n"
+
+    radios, bands, has_wpa3 = _infer_driver_capabilities(driver_name)
+    vendor = reg.get("provider") or "Unknown"
+    lines = [
+        "",
+        f"Interface name: {interface_name}",
+        "",
+        f"    Driver                    : {driver_name}",
+        f"    Vendor                    : {vendor}",
+        f"    Provider                  : {vendor}",
+        f"    Date                      : {reg.get('date') or 'Unknown'}",
+        f"    Version                   : {reg.get('version') or 'Unknown'}",
+        f"    INF file                  : {reg.get('inf') or 'Unknown'}",
+        "    Type                      : Native Wi-Fi Driver (Registry Fallback)",
+        f"    Radio types supported     : {' '.join(radios)}",
+    ]
+    if has_wpa3:
+        lines.append("    Authentication and cipher supported in infrastructure mode:")
+        lines.append("                                WPA2-Personal    CCMP")
+        lines.append("                                WPA3-Personal    CCMP")
+    lines.append(f"    Number of supported bands : {len(bands)}")
+    for b in bands:
+        lines.append(f"                                {b} [ 0 MHz - 0 MHz]")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def save_wlan_hardware_profile(job_folder: str) -> dict:
+    """
+    Save `wlan_interfaces.txt` and `wlan_drivers.txt` into `job_folder` without hanging
+    when `netsh wlan show drivers` deadlocks on Windows 11.
+    """
+    os.makedirs(job_folder, exist_ok=True)
+    _, iface_out, _ = _run_cmd_bounded(["netsh", "wlan", "show", "interfaces"], timeout=3.5)
+    iface_path = os.path.join(job_folder, "wlan_interfaces.txt")
+    with open(iface_path, "w", encoding="utf-8") as f:
+        f.write(iface_out)
+
+    iface_name = "Wi-Fi"
+    adapter_desc = ""
+    for line in iface_out.splitlines():
+        if ":" in line:
+            k, v = [x.strip() for x in line.split(":", 1)]
+            if k.lower() == "name" and v:
+                iface_name = v
+            elif k.lower() == "description" and v:
+                adapter_desc = v
+
+    drv_out = collect_wlan_drivers_text(interface_name=iface_name, preferred_desc=adapter_desc, netsh_timeout=2.0)
+    drv_path = os.path.join(job_folder, "wlan_drivers.txt")
+    with open(drv_path, "w", encoding="utf-8") as f:
+        f.write(drv_out)
+
+    return {"interface_name": iface_name, "adapter_description": adapter_desc}
 
 
 def _parse_ipconfig_wifi(ipconfig_output: str, interface_name: str = "Wi-Fi") -> dict:
@@ -360,13 +541,14 @@ def ping_target(host: str, count: int = 4, timeout_ms: int = 1000) -> dict:
     if not host or count <= 0:
         return result
 
+    hard_proc_timeout = max(1.6, (timeout_ms / 1000.0) + 1.1)
     samples = []
     for i in range(count):
-        proc = subprocess.run(
+        _, stdout, _ = _run_cmd_bounded(
             ["ping", "-n", "1", "-w", str(timeout_ms), host],
-            capture_output=True, text=True, errors="replace"
+            timeout=hard_proc_timeout,
         )
-        val = _parse_ping_sample(proc.stdout)
+        val = _parse_ping_sample(stdout)
         if val is not None:
             samples.append(val)
         if i + 1 < count:
@@ -389,14 +571,77 @@ def ping_target(host: str, count: int = 4, timeout_ms: int = 1000) -> dict:
     return result
 
 
-def measure_dns_resolution(domain: str = "speed.cloudflare.com") -> float:
-    """Measure DNS lookup time in milliseconds."""
+def _resolve_addrs_with_timeout(domain: str, port: int = 443, timeout_sec: float = 2.5) -> list:
+    """
+    Resolve `(family, ip)` tuples for `domain` on a daemon thread so a dead/stalled DNS
+    resolver on a client router never hangs `getaddrinfo` for 15-30+ seconds.
+    """
+    box = {"infos": [], "err": None}
+
+    def _worker():
+        try:
+            raw = socket.getaddrinfo(domain, port, 0, socket.SOCK_STREAM)
+            seen = set()
+            ordered_v4 = []
+            ordered_v6 = []
+            for fam, _, _, _, sockaddr in raw:
+                ip = sockaddr[0]
+                if (fam, ip) in seen:
+                    continue
+                seen.add((fam, ip))
+                if fam == socket.AF_INET:
+                    ordered_v4.append((fam, ip))
+                elif fam == socket.AF_INET6:
+                    ordered_v6.append((fam, ip))
+            # Prioritize IPv4 ahead of IPv6 to avoid broken residential IPv6 SLAAC blackholes
+            box["infos"] = ordered_v4 + ordered_v6
+        except Exception as e:
+            box["err"] = e
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=max(0.2, timeout_sec))
+    if t.is_alive():
+        return []
+    return box["infos"]
+
+
+def measure_dns_resolution(domain: str = "speed.cloudflare.com", timeout_sec: float = 2.5) -> float:
+    """Measure DNS lookup time in milliseconds with a strict wall-clock timeout."""
     t0 = time.perf_counter()
-    try:
-        socket.getaddrinfo(domain, 443)
+    addrs = _resolve_addrs_with_timeout(domain, 443, timeout_sec=timeout_sec)
+    if addrs:
         return round((time.perf_counter() - t0) * 1000.0, 1)
-    except Exception:
-        return -1.0
+    return -1.0
+
+
+def _run_daemon_parallel(callables: list, hard_timeout_sec: float) -> list:
+    """
+    Run `callables` concurrently on daemon threads and return a list of `(ok, value)` tuples
+    bounded strictly by `hard_timeout_sec` (never blocking forever like `ThreadPoolExecutor.__exit__`).
+    """
+    results = [(False, None)] * len(callables)
+    threads = []
+
+    def _wrap(idx, fn):
+        try:
+            results[idx] = (True, fn())
+        except Exception as exc:
+            results[idx] = (False, exc)
+
+    for i, fn in enumerate(callables):
+        t = threading.Thread(target=_wrap, args=(i, fn), daemon=True)
+        threads.append(t)
+        t.start()
+
+    deadline = time.perf_counter() + max(0.2, hard_timeout_sec)
+    for t in threads:
+        rem = deadline - time.perf_counter()
+        if rem <= 0:
+            break
+        t.join(timeout=rem)
+
+    return results
 
 
 def run_split_hop_diagnostics(gateway_ip: str = None, wan_ip: str = "1.1.1.1", count: int = 4) -> dict:
@@ -408,14 +653,17 @@ def run_split_hop_diagnostics(gateway_ip: str = None, wan_ip: str = "1.1.1.1", c
         wifi_info = get_active_wifi_interface()
         gateway_ip = wifi_info.get("gateway", "")
 
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        fut_gw = ex.submit(ping_target, gateway_ip, count, 800) if gateway_ip else None
-        fut_wan = ex.submit(ping_target, wan_ip, count, 1000)
-        fut_dns = ex.submit(measure_dns_resolution, "cloudflare.com")
-
-        gw_res = fut_gw.result() if fut_gw else ping_target("", count)
-        wan_res = fut_wan.result()
-        dns_ms = fut_dns.result()
+    hard_cap = max(4.5, count * 1.8 + 1.5)
+    tasks = [
+        (lambda: ping_target(gateway_ip, count, 800)) if gateway_ip else (lambda: ping_target("", count)),
+        lambda: ping_target(wan_ip, count, 1000),
+        lambda: measure_dns_resolution("cloudflare.com", timeout_sec=2.5),
+    ]
+    outs = _run_daemon_parallel(tasks, hard_timeout_sec=hard_cap)
+    gw_res = outs[0][1] if outs[0][0] and isinstance(outs[0][1], dict) else ping_target("", count)
+    wan_res = outs[1][1] if outs[1][0] and isinstance(outs[1][1], dict) else ping_target(wan_ip, 0)
+    wan_res["sent"] = count
+    dns_ms = outs[2][1] if outs[2][0] and isinstance(outs[2][1], (int, float)) else -1.0
 
     # Automated root-cause diagnosis
     diagnosis = "Healthy Wi-Fi & WAN"
@@ -435,17 +683,125 @@ def run_split_hop_diagnostics(gateway_ip: str = None, wan_ip: str = "1.1.1.1", c
     }
 
 
-def run_cloudflare_speedtest(duration_target_sec: float = 6.0) -> dict:
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """
-    Perform an HTTP/HTTPS Speedtest + Bufferbloat check against Cloudflare's edge network
-    (speed.cloudflare.com) using Python standard library.
-    Measures:
-      - ISP / Public IP / Cloudflare Edge Colo (via /cdn-cgi/trace)
-      - Unloaded HTTP/ICMP Latency & Jitter
-      - Download Mbps + Loaded Download Latency (Bufferbloat)
-      - Upload Mbps + Loaded Upload Latency (Bufferbloat)
-      - Bufferbloat Grade (A+ to F)
+    HTTPSConnection that connects directly to a verified `(ip, port)` while preserving
+    TLS SNI and certificate verification for `host` (`speed.cloudflare.com`).
+    Eliminates repeated DNS lookups and broken IPv6 sequential connect stalls.
     """
+
+    def __init__(
+        self,
+        host: str,
+        ip: str,
+        family: int = socket.AF_INET,
+        port: int = 443,
+        timeout: float = 3.5,
+        context: ssl.SSLContext = None,
+    ):
+        super().__init__(host, port=port, timeout=timeout, context=context)
+        self._target_ip = ip
+        self._target_family = family
+
+    def connect(self):
+        raw_sock = socket.socket(self._target_family, socket.SOCK_STREAM)
+        raw_sock.settimeout(self.timeout)
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            if self._target_family == socket.AF_INET6:
+                raw_sock.connect((self._target_ip, self.port, 0, 0))
+            else:
+                raw_sock.connect((self._target_ip, self.port))
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+            self.sock.settimeout(self.timeout)
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            raise
+
+
+def _close_conn_fast(conn):
+    """Close an HTTPConnection without blocking on unread SSL data."""
+    if conn is None:
+        return
+    try:
+        if getattr(conn, "sock", None) is not None:
+            conn.sock.settimeout(0.05)
+    except Exception:
+        pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _probe_cloudflare_edge(host: str, ctx: ssl.SSLContext, timeout_sec: float = 2.5) -> tuple:
+    """
+    Resolve `host` (with fallback to Cloudflare speedtest anycast IPv4s if DNS fails)
+    and race candidate endpoints concurrently (Happy Eyeballs) so broken IPv6 routes
+    never cause 10-60s stalls. Returns `(family, ip)` or raises `ConnectionError`.
+    """
+    candidates = list(_resolve_addrs_with_timeout(host, 443, timeout_sec=2.2))
+    seen_ips = {ip for _, ip in candidates}
+    for fb_ip in ("104.16.132.229", "104.16.133.229"):
+        if fb_ip not in seen_ips:
+            candidates.append((socket.AF_INET, fb_ip))
+            seen_ips.add(fb_ip)
+
+    winner = {"target": None, "err": None}
+    win_lock = threading.Lock()
+    done_evt = threading.Event()
+    pending = {"count": min(len(candidates), 4)}
+
+    def _try_candidate(fam, ip, delay_sec):
+        if delay_sec > 0 and done_evt.wait(delay_sec):
+            return
+        conn = None
+        try:
+            conn = _PinnedHTTPSConnection(host, ip=ip, family=fam, timeout=timeout_sec, context=ctx)
+            conn.connect()
+            with win_lock:
+                if winner["target"] is None:
+                    winner["target"] = (fam, ip)
+                    done_evt.set()
+        except Exception as e:
+            with win_lock:
+                winner["err"] = e
+        finally:
+            _close_conn_fast(conn)
+            with win_lock:
+                pending["count"] -= 1
+                if pending["count"] <= 0:
+                    done_evt.set()
+
+    for idx, (fam, ip) in enumerate(candidates[:4]):
+        # Give IPv4 a slight 40ms head-start over IPv6 while still racing all candidates
+        stagger = 0.04 * idx if fam == socket.AF_INET else 0.08 + 0.04 * idx
+        threading.Thread(target=_try_candidate, args=(fam, ip, stagger), daemon=True).start()
+
+    done_evt.wait(timeout=timeout_sec + 0.4)
+    if winner["target"] is not None:
+        return winner["target"]
+    raise ConnectionError(f"Unable to reach {host}: {winner['err'] or 'connection timed out'}")
+
+
+def run_cloudflare_speedtest(duration_target_sec: float = 6.0, progress_cb=None) -> dict:
+    """
+    Perform a stall-proof HTTP/HTTPS Speedtest + Bufferbloat check against Cloudflare's
+    edge network (`speed.cloudflare.com`) using Python standard library.
+    Key resilience guarantees:
+      - Happy-Eyeballs edge IP pre-probe eliminates broken-IPv6 & dead-DNS stalls
+      - Keep-Alive `HTTPSConnection` reuse avoids redundant TLS handshakes
+      - Single-recv `read1()` + 16 KB chunked upload writes with per-slice socket deadlines
+        prevent trickle-stream `BufferedReader.read()` / `sendall()` hangs
+      - Daemon worker threads with hard wall-clock phase budgets guarantee deterministic completion
+    """
+    host = "speed.cloudflare.com"
     ctx = ssl.create_default_context()
     headers = {
         "User-Agent": (
@@ -456,7 +812,15 @@ def run_cloudflare_speedtest(duration_target_sec: float = 6.0) -> dict:
         "Referer": "https://speed.cloudflare.com/",
         "Origin": "https://speed.cloudflare.com",
         "Accept": "*/*",
+        "Connection": "keep-alive",
     }
+
+    def _notify(msg: str):
+        if callable(progress_cb):
+            try:
+                progress_cb(msg)
+            except Exception:
+                pass
 
     result = {
         "timestamp": datetime.now().isoformat(),
@@ -476,10 +840,21 @@ def run_cloudflare_speedtest(duration_target_sec: float = 6.0) -> dict:
     }
 
     try:
-        # 1. Fetch Cloudflare Edge Trace Info
-        req = urllib.request.Request("https://speed.cloudflare.com/cdn-cgi/trace", headers=headers)
-        with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-            trace_text = resp.read().decode("utf-8", errors="replace")
+        # 0. Pre-probe fastest working Cloudflare edge IP (eliminates IPv6 blackholes & DNS hangs)
+        _notify("Connecting to Cloudflare edge...")
+        edge_family, edge_ip = _probe_cloudflare_edge(host, ctx, timeout_sec=2.5)
+
+        def _new_conn(timeout_s: float = 3.0) -> _PinnedHTTPSConnection:
+            return _PinnedHTTPSConnection(
+                host, ip=edge_ip, family=edge_family, port=443, timeout=timeout_s, context=ctx
+            )
+
+        # 1. Fetch Cloudflare Edge Trace Info + Optional Unloaded HTTP RTT on Keep-Alive socket
+        trace_conn = _new_conn(timeout_s=3.5)
+        try:
+            trace_conn.request("GET", "/cdn-cgi/trace", headers=headers)
+            resp = trace_conn.getresponse()
+            trace_text = resp.read(8192).decode("utf-8", errors="replace")
             for line in trace_text.splitlines():
                 if line.startswith("ip="):
                     result["public_ip"] = line.split("=", 1)[1].strip()
@@ -488,120 +863,192 @@ def run_cloudflare_speedtest(duration_target_sec: float = 6.0) -> dict:
                 elif line.startswith("http="):
                     result["http_protocol"] = line.split("=", 1)[1].strip()
 
-        # 2. Measure Unloaded Latency (5 lightweight HTTP RTT probes + ICMP 1.1.1.1)
-        unloaded_ping = ping_target("1.1.1.1", count=5, timeout_ms=800)
-        if unloaded_ping["avg_ms"] is not None:
-            result["unloaded_ping_ms"] = unloaded_ping["avg_ms"]
-            result["unloaded_jitter_ms"] = unloaded_ping["jitter_ms"]
-        else:
-            http_rtts = []
-            for _ in range(4):
-                t0 = time.perf_counter()
-                r = urllib.request.Request("https://speed.cloudflare.com/__down?bytes=0", headers=headers)
-                with urllib.request.urlopen(r, timeout=3, context=ctx) as resp:
-                    resp.read()
-                http_rtts.append((time.perf_counter() - t0) * 1000.0)
-            result["unloaded_ping_ms"] = round(min(http_rtts), 1)
-            result["unloaded_jitter_ms"] = round(statistics.pstdev(http_rtts), 1)
+            # 2. Measure Unloaded Latency (ICMP 1.1.1.1, with Keep-Alive HTTP RTT fallback if ICMP blocked)
+            _notify(f"Measuring unloaded latency (Edge {result['colo']})...")
+            unloaded_ping = ping_target("1.1.1.1", count=4, timeout_ms=650)
+            if unloaded_ping["avg_ms"] is not None:
+                result["unloaded_ping_ms"] = unloaded_ping["avg_ms"]
+                result["unloaded_jitter_ms"] = unloaded_ping["jitter_ms"]
+            else:
+                http_rtts = []
+                rtt_deadline = time.perf_counter() + 2.5
+                for _ in range(4):
+                    rem = rtt_deadline - time.perf_counter()
+                    if rem <= 0.15:
+                        break
+                    if trace_conn.sock:
+                        trace_conn.sock.settimeout(min(1.2, rem))
+                    t0 = time.perf_counter()
+                    trace_conn.request("GET", "/__down?bytes=0", headers=headers)
+                    r0 = trace_conn.getresponse()
+                    r0.read()
+                    http_rtts.append((time.perf_counter() - t0) * 1000.0)
+                if http_rtts:
+                    result["unloaded_ping_ms"] = round(min(http_rtts), 1)
+                    result["unloaded_jitter_ms"] = round(statistics.pstdev(http_rtts), 1) if len(http_rtts) > 1 else 0.0
+        finally:
+            _close_conn_fast(trace_conn)
+
+        def _start_loaded_ping_daemon(samples_out: list, max_phase_sec: float):
+            stop_evt = threading.Event()
+            phase_end = time.perf_counter() + max_phase_sec
+
+            def _ping_loop():
+                while not stop_evt.is_set() and time.perf_counter() < phase_end:
+                    p = ping_target("1.1.1.1", count=1, timeout_ms=600)
+                    if p["avg_ms"] is not None:
+                        samples_out.append(p["avg_ms"])
+                    stop_evt.wait(0.15)
+
+            th = threading.Thread(target=_ping_loop, daemon=True)
+            th.start()
+            return stop_evt, th
 
         # 3. Download Throughput Test + Simultaneous Loaded Ping (Bufferbloat)
-        dl_stop = False
-
-        def loaded_ping_worker(target_list):
-            while not dl_stop:
-                p = ping_target("1.1.1.1", count=1, timeout_ms=800)
-                if p["avg_ms"] is not None:
-                    target_list.append(p["avg_ms"])
-                time.sleep(0.15)
-
+        dl_budget = max(1.2, float(duration_target_sec) * 0.60)
+        _notify("Testing download throughput & bufferbloat...")
         loaded_dl_samples = []
-        ping_thread = ThreadPoolExecutor(max_workers=1)
-        ping_fut = ping_thread.submit(loaded_ping_worker, loaded_dl_samples)
+        dl_ping_stop, dl_ping_th = _start_loaded_ping_daemon(loaded_dl_samples, dl_budget + 3.0)
 
-        def download_worker(chunk_size_bytes, req_headers=None) -> int:
-            worker_bytes = 0
-            hdrs = req_headers or headers
-            t_end = time.perf_counter() + (duration_target_sec * 0.65)
-            while time.perf_counter() < t_end:
-                url = f"https://speed.cloudflare.com/__down?bytes={chunk_size_bytes}"
-                req_dl = urllib.request.Request(url, headers=hdrs)
+        def _run_download_pass(req_headers: dict, pass_budget: float) -> tuple:
+            t_pass_start = time.perf_counter()
+            pass_deadline = t_pass_start + pass_budget
+            waf_blocked = {"flag": False}
+
+            def _dl_worker() -> int:
+                worker_bytes = 0
+                conn = None
                 try:
-                    with urllib.request.urlopen(req_dl, timeout=6, context=ctx) as resp:
-                        while True:
-                            buf = resp.read(65536)
+                    rem_init = pass_deadline - time.perf_counter()
+                    if rem_init <= 0.15:
+                        return 0
+                    conn = _new_conn(timeout_s=min(2.5, rem_init))
+                    conn.connect()
+                    while time.perf_counter() < pass_deadline:
+                        rem = pass_deadline - time.perf_counter()
+                        if rem <= 0.1:
+                            break
+                        conn.sock.settimeout(max(0.25, min(2.0, rem)))
+                        conn.request("GET", "/__down?bytes=8000000", headers=req_headers)
+                        resp = conn.getresponse()
+                        if resp.status in (403, 429):
+                            waf_blocked["flag"] = True
+                            break
+                        if resp.status >= 400:
+                            break
+                        completed_body = False
+                        while time.perf_counter() < pass_deadline:
+                            rem_chunk = pass_deadline - time.perf_counter()
+                            if rem_chunk <= 0.05:
+                                break
+                            conn.sock.settimeout(max(0.2, min(1.8, rem_chunk)))
+                            buf = resp.read1(32768) if hasattr(resp, "read1") else resp.read(16384)
                             if not buf:
+                                completed_body = True
                                 break
                             worker_bytes += len(buf)
-                            if time.perf_counter() >= t_end:
-                                break
+                        if not completed_body:
+                            # Deadline reached mid-stream; close immediately without draining 8 MB
+                            break
                 except Exception:
-                    break
-            return worker_bytes
+                    pass
+                finally:
+                    _close_conn_fast(conn)
+                return worker_bytes
 
-        t_dl_start = time.perf_counter()
-        # Run 3 parallel download streams for accurate Wi-Fi throughput saturation
-        with ThreadPoolExecutor(max_workers=3) as dl_ex:
-            futs = [dl_ex.submit(download_worker, 15_000_000) for _ in range(3)]
-            dl_bytes_total = sum(f.result() for f in as_completed(futs))
-        # Fallback if primary headers were rejected (e.g. WAF 403)
-        if dl_bytes_total == 0:
-            t_dl_start = time.perf_counter()
-            fallback_headers = {"User-Agent": "curl/8.7.1", "Accept": "*/*"}
-            with ThreadPoolExecutor(max_workers=3) as dl_ex:
-                futs = [dl_ex.submit(download_worker, 15_000_000, fallback_headers) for _ in range(3)]
-                dl_bytes_total = sum(f.result() for f in as_completed(futs))
-        t_dl_elapsed = max(0.1, time.perf_counter() - t_dl_start)
-        dl_stop = True
-        try:
-            ping_fut.result(timeout=2)
-        except Exception:
-            pass
-        finally:
-            ping_thread.shutdown(wait=False)
+            worker_outs = _run_daemon_parallel([_dl_worker, _dl_worker, _dl_worker], hard_timeout_sec=pass_budget + 2.2)
+            total_b = sum(val for ok, val in worker_outs if ok and isinstance(val, int))
+            elapsed = max(0.1, time.perf_counter() - t_pass_start)
+            return total_b, elapsed, waf_blocked["flag"]
+
+        active_headers = headers
+        dl_bytes_total, t_dl_elapsed, was_waf_blocked = _run_download_pass(active_headers, dl_budget)
+        if dl_bytes_total == 0 and was_waf_blocked:
+            active_headers = {"User-Agent": "curl/8.7.1", "Accept": "*/*", "Connection": "keep-alive"}
+            dl_bytes_total, t_dl_elapsed, _ = _run_download_pass(active_headers, dl_budget)
+
+        dl_ping_stop.set()
+        dl_ping_th.join(timeout=0.8)
 
         result["download_mbps"] = round((dl_bytes_total * 8) / (t_dl_elapsed * 1_000_000), 1)
         if loaded_dl_samples:
             result["loaded_dl_ping_ms"] = round(sum(loaded_dl_samples) / len(loaded_dl_samples), 1)
 
-        # 4. Upload Throughput Test + Simultaneous Loaded Ping
-        dl_stop = False
+        # 4. Upload Throughput Test + Simultaneous Loaded Ping (Keep-Alive + 16 KB deadline-checked writes)
+        ul_budget = max(1.0, float(duration_target_sec) * 0.45)
+        _notify(f"Download {result['download_mbps']} Mbps — testing upload throughput...")
         loaded_ul_samples = []
-        ping_thread_ul = ThreadPoolExecutor(max_workers=1)
-        ping_fut_ul = ping_thread_ul.submit(loaded_ping_worker, loaded_ul_samples)
+        ul_ping_stop, ul_ping_th = _start_loaded_ping_daemon(loaded_ul_samples, ul_budget + 3.0)
 
-        # Use 256 KB upload blocks so slow residential uplinks (<2 Mbps) don't time out mid-block
-        payload = b"0" * 256_000
+        small_payload = memoryview(b"0" * 65_536)
+        large_payload = memoryview(b"0" * 262_144)
+        t_ul_start = time.perf_counter()
+        ul_deadline = t_ul_start + ul_budget
 
-        def upload_worker() -> int:
+        def _ul_worker() -> int:
             worker_bytes = 0
-            t_end = time.perf_counter() + (duration_target_sec * 0.45)
-            while time.perf_counter() < t_end:
-                req_ul = urllib.request.Request(
-                    "https://speed.cloudflare.com/__up",
-                    data=payload,
-                    headers={**headers, "Content-Type": "application/octet-stream"},
-                    method="POST"
-                )
-                try:
-                    with urllib.request.urlopen(req_ul, timeout=5, context=ctx) as resp:
-                        resp.read()
-                    worker_bytes += len(payload)
-                except Exception:
-                    break
+            conn = None
+            cur_payload = small_payload
+            try:
+                rem_init = ul_deadline - time.perf_counter()
+                if rem_init <= 0.15:
+                    return 0
+                conn = _new_conn(timeout_s=min(2.5, rem_init))
+                conn.connect()
+                while time.perf_counter() < ul_deadline:
+                    rem = ul_deadline - time.perf_counter()
+                    if rem <= 0.12:
+                        break
+                    t_req0 = time.perf_counter()
+                    conn.sock.settimeout(max(0.25, min(2.0, rem)))
+                    conn.putrequest("POST", "/__up")
+                    for hk, hv in active_headers.items():
+                        conn.putheader(hk, hv)
+                    conn.putheader("Content-Type", "application/octet-stream")
+                    conn.putheader("Content-Length", str(len(cur_payload)))
+                    conn.endheaders()
+
+                    sent_this_post = 0
+                    aborted_mid_post = False
+                    total_len = len(cur_payload)
+                    while sent_this_post < total_len:
+                        rem_send = ul_deadline - time.perf_counter()
+                        if rem_send <= 0.05:
+                            aborted_mid_post = True
+                            break
+                        conn.sock.settimeout(max(0.2, min(1.8, rem_send)))
+                        end_idx = min(sent_this_post + 16_384, total_len)
+                        conn.send(cur_payload[sent_this_post:end_idx])
+                        sent_this_post = end_idx
+
+                    if aborted_mid_post:
+                        worker_bytes += sent_this_post
+                        break
+
+                    rem_resp = max(0.25, min(1.8, (ul_deadline - time.perf_counter()) + 0.6))
+                    conn.sock.settimeout(rem_resp)
+                    resp_ul = conn.getresponse()
+                    resp_ul.read()
+                    if resp_ul.status < 400:
+                        worker_bytes += total_len
+                    else:
+                        break
+
+                    # Scale up from 64 KB to 256 KB blocks on fast uplinks (> ~1.5 Mbps per stream)
+                    if cur_payload is small_payload and (time.perf_counter() - t_req0) < 0.35:
+                        cur_payload = large_payload
+            except Exception:
+                pass
+            finally:
+                _close_conn_fast(conn)
             return worker_bytes
 
-        t_ul_start = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=2) as ul_ex:
-            futs = [ul_ex.submit(upload_worker) for _ in range(2)]
-            ul_bytes_total = sum(f.result() for f in as_completed(futs))
+        ul_outs = _run_daemon_parallel([_ul_worker, _ul_worker], hard_timeout_sec=ul_budget + 2.2)
+        ul_bytes_total = sum(val for ok, val in ul_outs if ok and isinstance(val, int))
         t_ul_elapsed = max(0.1, time.perf_counter() - t_ul_start)
-        dl_stop = True
-        try:
-            ping_fut_ul.result(timeout=2)
-        except Exception:
-            pass
-        finally:
-            ping_thread_ul.shutdown(wait=False)
+
+        ul_ping_stop.set()
+        ul_ping_th.join(timeout=0.8)
 
         result["upload_mbps"] = round((ul_bytes_total * 8) / (t_ul_elapsed * 1_000_000), 1)
         if loaded_ul_samples:
@@ -626,9 +1073,11 @@ def run_cloudflare_speedtest(duration_target_sec: float = 6.0) -> dict:
             result["bufferbloat_grade"] = "D/F (Severe Bufferbloat - Video Calls May Drop)"
 
         result["status"] = "success"
+        _notify(f"Speedtest complete: {result['download_mbps']} / {result['upload_mbps']} Mbps")
 
     except Exception as e:
         result["error"] = str(e)
+        _notify(f"Speedtest failed: {e}")
 
     return result
 
@@ -742,9 +1191,9 @@ def run_lan_discovery(job_folder: str, max_sweep_hosts: int = 1024) -> list:
     gw = wifi.get("gateway", "")
 
     # Save ipconfig /all
-    ip_proc = subprocess.run(["ipconfig", "/all"], capture_output=True, text=True, errors="replace")
+    _, ip_all_out, _ = _run_cmd_bounded(["ipconfig", "/all"], timeout=5.0)
     with open(os.path.join(job_folder, "lan_ipconfig.txt"), "w", encoding="utf-8") as f:
-        f.write(ip_proc.stdout)
+        f.write(ip_all_out)
 
     # Fast parallel ARP cache warmup of local subnet if connected
     target_net = _build_target_network(ipv4, subnet_mask)
@@ -771,30 +1220,42 @@ def run_lan_discovery(job_folder: str, max_sweep_hosts: int = 1024) -> list:
 
         # 2. Fast parallel ICMP ping sweep (32 workers) to wake sleeping Wi-Fi clients
         def quick_ping(ip):
-            subprocess.run(
-                ["ping", "-n", "1", "-w", "180", ip],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
+            try:
+                subprocess.run(
+                    ["ping", "-n", "1", "-w", "180", ip],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
 
-        with ThreadPoolExecutor(max_workers=32) as ex:
-            list(ex.map(quick_ping, target_ips))
+        ex = ThreadPoolExecutor(max_workers=32)
+        try:
+            futs = [ex.submit(quick_ping, ip) for ip in target_ips]
+            wait(futs, timeout=max(4.0, (len(target_ips) / 32.0) * 0.6 + 2.5))
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     # Capture arp -a
-    arp_proc = subprocess.run(["arp", "-a"], capture_output=True, text=True, errors="replace")
+    _, arp_out, _ = _run_cmd_bounded(["arp", "-a"], timeout=4.0)
     with open(os.path.join(job_folder, "lan_arp_table.txt"), "w", encoding="utf-8") as f:
-        f.write(arp_proc.stdout)
+        f.write(arp_out)
 
-    devices = _parse_arp_table(arp_proc.stdout, local_ipv4=ipv4, gateway_ip=gw, subnet_mask=subnet_mask)
+    devices = _parse_arp_table(arp_out, local_ipv4=ipv4, gateway_ip=gw, subnet_mask=subnet_mask)
 
-    # Best-effort parallel reverse DNS hostname resolution
+    # Best-effort parallel reverse DNS hostname resolution (hard-bounded so NetBIOS timeouts never stall)
     if devices:
-        with ThreadPoolExecutor(max_workers=16) as ex:
-            host_futs = {ex.submit(_resolve_hostname_safe, d["ip"]): d for d in devices}
-            for fut in as_completed(host_futs):
+        ex_dns = ThreadPoolExecutor(max_workers=16)
+        try:
+            host_futs = {ex_dns.submit(_resolve_hostname_safe, d["ip"]): d for d in devices}
+            done_futs, _ = wait(host_futs.keys(), timeout=3.0)
+            for fut in done_futs:
                 try:
                     host_futs[fut]["hostname"] = fut.result()
                 except Exception:
                     host_futs[fut]["hostname"] = ""
+        finally:
+            ex_dns.shutdown(wait=False, cancel_futures=True)
 
     csv_path = os.path.join(job_folder, "lan_devices.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
@@ -811,10 +1272,17 @@ def main():
     parser.add_argument("--speedtest", action="store_true", help="Run Cloudflare Speedtest + Bufferbloat check")
     parser.add_argument("--ping", action="store_true", help="Run Gateway vs. WAN split-hop ping & jitter test")
     parser.add_argument("--lan-sweep", type=str, metavar="JOB_FOLDER", help="Run fast /24 LAN ping sweep and save enriched ARP table")
+    parser.add_argument("--save-hw-profile", type=str, metavar="JOB_FOLDER", help="Safely save wlan_interfaces.txt and wlan_drivers.txt with hang protection")
     parser.add_argument("--out-json", type=str, help="Save speedtest & ping diagnostics to JSON file")
     parser.add_argument("--waypoint", type=str, default="Baseline", help="Location label for the speedtest record")
 
     args = parser.parse_args()
+
+    if args.save_hw_profile:
+        save_wlan_hardware_profile(args.save_hw_profile)
+        print("[+] Saved Wi-Fi adapter driver and interface profile.", flush=True)
+        if not (args.speedtest or args.ping or args.lan_sweep or args.out_json):
+            return
 
     combined = {
         "waypoint": args.waypoint,
@@ -824,29 +1292,29 @@ def main():
 
     w = combined["wifi_interface"]
     print(f"[*] Active Wi-Fi Link: SSID='{w['ssid']}' | BSSID={w['bssid']} ({w['band']} Ch {w['channel']}) | "
-          f"RSSI={w['true_rssi_dbm']} dBm ({w['signal_pct']}%) | Tx/Rx={w['tx_rate_mbps']}/{w['rx_rate_mbps']} Mbps")
+          f"RSSI={w['true_rssi_dbm']} dBm ({w['signal_pct']}%) | Tx/Rx={w['tx_rate_mbps']}/{w['rx_rate_mbps']} Mbps", flush=True)
 
     if args.ping or args.speedtest:
-        print("[*] Testing Split-Hop Latency (Local Gateway vs. Cloudflare 1.1.1.1)...")
+        print("[*] Testing Split-Hop Latency (Local Gateway vs. Cloudflare 1.1.1.1)...", flush=True)
         hop = run_split_hop_diagnostics(w.get("gateway"))
         combined["split_hop_ping"] = hop
         gw = hop["gateway"]
         wan = hop["wan"]
-        print(f"    -> Local Gateway ({gw['host'] or 'N/A'}): Avg={gw['avg_ms']} ms | Jitter={gw['jitter_ms']} ms | Loss={gw['loss_pct']}%")
-        print(f"    -> WAN (1.1.1.1)          : Avg={wan['avg_ms']} ms | Jitter={wan['jitter_ms']} ms | Loss={wan['loss_pct']}% | DNS={hop['dns_lookup_ms']} ms")
-        print(f"    -> Diagnosis              : {hop['diagnosis']}")
+        print(f"    -> Local Gateway ({gw['host'] or 'N/A'}): Avg={gw['avg_ms']} ms | Jitter={gw['jitter_ms']} ms | Loss={gw['loss_pct']}%", flush=True)
+        print(f"    -> WAN (1.1.1.1)          : Avg={wan['avg_ms']} ms | Jitter={wan['jitter_ms']} ms | Loss={wan['loss_pct']}% | DNS={hop['dns_lookup_ms']} ms", flush=True)
+        print(f"    -> Diagnosis              : {hop['diagnosis']}", flush=True)
 
     if args.speedtest:
-        print("[*] Running Cloudflare Speedtest + Loaded Latency (Bufferbloat) check...")
-        st = run_cloudflare_speedtest()
+        print("[*] Running Cloudflare Speedtest + Loaded Latency (Bufferbloat) check...", flush=True)
+        st = run_cloudflare_speedtest(progress_cb=lambda msg: print(f"    ... {msg}", flush=True))
         combined["speedtest"] = st
         if st["status"] == "success":
-            print(f"    -> Download : {st['download_mbps']} Mbps (Loaded Ping: {st['loaded_dl_ping_ms']} ms)")
-            print(f"    -> Upload   : {st['upload_mbps']} Mbps (Loaded Ping: {st['loaded_ul_ping_ms']} ms)")
-            print(f"    -> Unloaded : {st['unloaded_ping_ms']} ms (Jitter: {st['unloaded_jitter_ms']} ms) | Edge Colo: {st['colo']} | Public IP: {st['public_ip']}")
-            print(f"    -> Bufferbloat: +{st['bufferbloat_delta_ms']} ms ({st['bufferbloat_grade']})")
+            print(f"    -> Download : {st['download_mbps']} Mbps (Loaded Ping: {st['loaded_dl_ping_ms']} ms)", flush=True)
+            print(f"    -> Upload   : {st['upload_mbps']} Mbps (Loaded Ping: {st['loaded_ul_ping_ms']} ms)", flush=True)
+            print(f"    -> Unloaded : {st['unloaded_ping_ms']} ms (Jitter: {st['unloaded_jitter_ms']} ms) | Edge Colo: {st['colo']} | Public IP: {st['public_ip']}", flush=True)
+            print(f"    -> Bufferbloat: +{st['bufferbloat_delta_ms']} ms ({st['bufferbloat_grade']})", flush=True)
         else:
-            print(f"    [!] Speedtest could not reach Cloudflare: {st['error']}")
+            print(f"    [!] Speedtest could not reach Cloudflare: {st['error']}", flush=True)
 
     if args.lan_sweep:
         devices = run_lan_discovery(args.lan_sweep)
@@ -865,7 +1333,7 @@ def main():
         existing.append(combined)
         with open(args.out_json, "w", encoding="utf-8") as f:
             json.dump(existing, f, indent=2)
-        print(f"[+] Saved diagnostics telemetry -> {args.out_json}")
+        print(f"[+] Saved diagnostics telemetry -> {args.out_json}", flush=True)
 
 
 if __name__ == "__main__":

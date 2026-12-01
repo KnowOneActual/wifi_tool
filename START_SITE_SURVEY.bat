@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
-title Field Site Survey - Technician Workflow Assistant v2.1.0-beta
+title Field Site Survey - Technician Workflow Assistant v2.1.1-beta
 color 1F
 
 :: Ensure Jobs root directory exists
@@ -9,7 +9,7 @@ if not exist "%~dp0Jobs" mkdir "%~dp0Jobs"
 
 cls
 echo ===============================================================================
-echo         WI-FI SITE SURVEY - FIELD TECHNICIAN ASSISTANT (v2.1.0-BETA)
+echo         WI-FI SITE SURVEY - FIELD TECHNICIAN ASSISTANT (v2.1.1-BETA)
 echo ===============================================================================
 echo  [!] BETA TESTING NOTICE: Do not use as sole production deliverable yet.
 echo      All feedback and bug reports are welcome:
@@ -94,9 +94,7 @@ python -c "import json, os; meta = {'job_name': os.environ.get('JOB_NAME',''), '
 echo -------------------------------------------------------------------------------
 echo [STEP 1/4] Hardware Check, Live RF Baseline ^& Cloudflare Speedtest...
 echo -------------------------------------------------------------------------------
-netsh wlan show interfaces > "%JOB_FOLDER%\wlan_interfaces.txt"
-netsh wlan show drivers > "%JOB_FOLDER%\wlan_drivers.txt"
-echo [+] Saved Wi-Fi adapter driver and interface profile.
+python "%~dp0network_diagnostics.py" --save-hw-profile "%JOB_FOLDER%"
 
 echo [*] Triggering live hardware RF scan (2.4 / 5 / 6 GHz)...
 python "%~dp0survey_scanner.py" --scan --save-json "%JOB_FOLDER%\baseline_rf_scan.json" > "%JOB_FOLDER%\baseline_rf_scan.txt"

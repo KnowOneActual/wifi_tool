@@ -684,7 +684,11 @@ def _run_netsh_fallback(live_refresh: bool = True) -> list:
         force_wlan_scan(wait_seconds=2.8)
 
     cmd = ["netsh", "wlan", "show", "networks", "mode=bssid"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=8)
+    except subprocess.TimeoutExpired:
+        print("Error running netsh: command timed out")
+        return []
     if proc.returncode != 0:
         print(f"Error running netsh: {proc.stderr}")
         return []
@@ -848,7 +852,7 @@ def _next_waypoint_id(telemetry_file: str, log_file: str) -> int:
     return max_id + 1
 
 
-def record_waypoint(waypoint_name, target_ssid=None, log_file="survey_log.csv", run_speedtest=False):
+def record_waypoint(waypoint_name, target_ssid=None, log_file="survey_log.csv", run_speedtest=False, progress_cb=None):
     # Support trailing '*' on waypoint name as a shortcut to trigger a room speedtest
     clean_waypoint = waypoint_name.strip()
     if clean_waypoint.endswith("*"):
@@ -945,33 +949,45 @@ def record_waypoint(waypoint_name, target_ssid=None, log_file="survey_log.csv", 
     ul_mbps = ""
     bb_grade = ""
     if run_speedtest:
-        print(f"    [*] Running Cloudflare Speedtest + Bufferbloat at '{clean_waypoint}'...")
-        st = run_cloudflare_speedtest(duration_target_sec=5.0)
+        print(f"    [*] Running Cloudflare Speedtest + Bufferbloat at '{clean_waypoint}'...", flush=True)
+
+        def _wp_progress(msg: str):
+            print(f"        ... {msg}", flush=True)
+            if callable(progress_cb):
+                try:
+                    progress_cb(msg)
+                except Exception:
+                    pass
+
+        st = run_cloudflare_speedtest(duration_target_sec=5.0, progress_cb=_wp_progress)
         if st.get("status") == "success":
             dl_mbps = st["download_mbps"]
             ul_mbps = st["upload_mbps"]
             bb_grade = st["bufferbloat_grade"]
-            print(f"    [+] Speedtest: Down={dl_mbps} Mbps | Up={ul_mbps} Mbps | Bufferbloat={bb_grade}")
-            # Also save to speedtest_results.json in job folder
-            st_json_path = os.path.join(job_dir, "speedtest_results.json")
-            existing = []
-            if os.path.exists(st_json_path):
-                try:
-                    with open(st_json_path, "r", encoding="utf-8") as sf:
-                        d = json.load(sf)
-                        existing = d if isinstance(d, list) else [d]
-                except Exception:
-                    existing = []
-            existing.append({
-                "waypoint": clean_waypoint,
-                "waypoint_id": waypoint_id,
-                "timestamp": datetime.now().isoformat(),
-                "wifi_interface": wifi_link,
-                "split_hop_ping": hop,
-                "speedtest": st
-            })
-            with open(st_json_path, "w", encoding="utf-8") as sf:
-                json.dump(existing, sf, indent=2)
+            print(f"    [+] Speedtest: Down={dl_mbps} Mbps | Up={ul_mbps} Mbps | Bufferbloat={bb_grade}", flush=True)
+        else:
+            print(f"    [!] Speedtest could not complete at '{clean_waypoint}': {st.get('error') or 'unreachable'}", flush=True)
+
+        # Save both successful and failed diagnostic runs to speedtest_results.json in job folder
+        st_json_path = os.path.join(job_dir, "speedtest_results.json")
+        existing = []
+        if os.path.exists(st_json_path):
+            try:
+                with open(st_json_path, "r", encoding="utf-8") as sf:
+                    d = json.load(sf)
+                    existing = d if isinstance(d, list) else [d]
+            except Exception:
+                existing = []
+        existing.append({
+            "waypoint": clean_waypoint,
+            "waypoint_id": waypoint_id,
+            "timestamp": datetime.now().isoformat(),
+            "wifi_interface": wifi_link,
+            "split_hop_ping": hop,
+            "speedtest": st
+        })
+        with open(st_json_path, "w", encoding="utf-8") as sf:
+            json.dump(existing, sf, indent=2)
 
     tel_existing_headers = _get_existing_csv_headers(telemetry_file)
     default_tel_fields = [

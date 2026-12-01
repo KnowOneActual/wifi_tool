@@ -713,6 +713,144 @@ Total Detected BSSIDs: 2 | Timestamp: 2026-11-24 08:00:00
             compare_jobs._normalize_room_key("1st Flr Kitchen"),
         )
 
+    def test_wlan_drivers_registry_fallback_when_netsh_hangs(self):
+        import unittest.mock as mock
+        import time
+
+        # Simulate Windows 11 24H2 `netsh wlan show drivers` timing out after printing 27-byte header
+        with mock.patch.object(
+            network_diagnostics,
+            "_run_cmd_bounded",
+            return_value=(-1, "\nInterface name: Wi-Fi\n", "timeout"),
+        ), mock.patch.object(
+            network_diagnostics,
+            "_read_wifi_driver_from_registry",
+            return_value={
+                "driver": "Intel(R) Wi-Fi 6 AX201 160MHz",
+                "provider": "Intel",
+                "version": "23.160.0.4",
+                "date": "7/21/2025",
+                "inf": "oem26.inf",
+            },
+        ):
+            drv_txt = network_diagnostics.collect_wlan_drivers_text("Wi-Fi")
+            self.assertIn("Intel(R) Wi-Fi 6 AX201 160MHz", drv_txt)
+            self.assertIn("802.11ax", drv_txt)
+            self.assertIn("WPA3-Personal", drv_txt)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with open(os.path.join(tmpdir, "wlan_drivers.txt"), "w", encoding="utf-8") as f:
+                    f.write(drv_txt)
+                parsed = generate_job_summary.parse_wlan_drivers(tmpdir)
+                self.assertTrue(parsed["supports_wifi6"])
+                self.assertFalse(parsed["supports_6ghz"])
+                self.assertTrue(parsed["supports_wpa3"])
+
+        # Verify daemon parallel runner strictly enforces hard wall-clock timeout even if a worker blocks
+        t0 = time.perf_counter()
+        res = network_diagnostics._run_daemon_parallel(
+            [lambda: 42, lambda: (time.sleep(10), 99)[1]],
+            hard_timeout_sec=0.25,
+        )
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 1.2)
+        self.assertEqual(res[0], (True, 42))
+        self.assertEqual(res[1], (False, None))
+
+    def test_web_ui_speedtest_action_and_nonblocking_live_poll(self):
+        import unittest.mock as mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            job_id = "SpeedSite_20261201"
+            job_dir = os.path.join(tmpdir, job_id)
+            os.makedirs(job_dir)
+            with open(os.path.join(job_dir, "job_meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"job_name": "SpeedSite", "target_ssid": "FastWiFi", "date": "20261201"}, f)
+
+            fake_st = {
+                "timestamp": "2026-12-01T06:00:00",
+                "public_ip": "203.0.113.10",
+                "colo": "ORD",
+                "http_protocol": "http/1.1",
+                "unloaded_ping_ms": 12.0,
+                "unloaded_jitter_ms": 1.2,
+                "download_mbps": 250.5,
+                "loaded_dl_ping_ms": 28.0,
+                "upload_mbps": 42.3,
+                "loaded_ul_ping_ms": 18.0,
+                "bufferbloat_delta_ms": 16.0,
+                "bufferbloat_grade": "A (Minimal Bufferbloat)",
+                "status": "success",
+                "error": "",
+            }
+            fake_wifi = {"ssid": "FastWiFi", "bssid": "50:61:3f:11:22:33", "gateway": "192.168.4.1", "true_rssi_dbm": -54}
+            fake_hop = {
+                "gateway": {"host": "192.168.4.1", "avg_ms": 2.0, "loss_pct": 0.0},
+                "wan": {"host": "1.1.1.1", "avg_ms": 12.0, "loss_pct": 0.0},
+                "dns_lookup_ms": 15.0,
+                "diagnosis": "Healthy Wi-Fi & WAN",
+            }
+
+            srv = survey_web_ui.create_server(jobs_root=tmpdir, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with mock.patch.object(network_diagnostics, "get_active_wifi_interface", return_value=fake_wifi), \
+                     mock.patch.object(network_diagnostics, "run_split_hop_diagnostics", return_value=fake_hop), \
+                     mock.patch.object(network_diagnostics, "run_cloudflare_speedtest", return_value=fake_st):
+                    req = urllib.request.Request(
+                        f"{base}/api/jobs/{job_id}/actions/speedtest",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        self.assertIn("250.5", payload["message"])
+                        self.assertEqual(len(payload["state"]["speedtests"]), 1)
+
+                # While _SURVEY_LOCK is held, /api/live must return cached status immediately without scanning
+                with survey_web_ui._SURVEY_LOCK:
+                    survey_web_ui._set_busy("speedtest", "Speedtest: Testing download throughput...")
+                    try:
+                        with urllib.request.urlopen(f"{base}/api/live", timeout=2) as resp:
+                            live_data = json.loads(resp.read().decode("utf-8"))
+                            self.assertEqual(live_data["busy_action"], "speedtest")
+                            self.assertIn("download", live_data["busy_stage"])
+                    finally:
+                        survey_web_ui._set_busy("", "")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_setup_check_preflight_helpers(self):
+        import unittest.mock as mock
+        import setup_check
+
+        py_info = setup_check.check_python_runtime()
+        self.assertTrue(py_info["ok"])
+        self.assertEqual(py_info["missing_modules"], [])
+
+        with mock.patch.object(
+            network_diagnostics,
+            "get_active_wifi_interface",
+            return_value={"interface_name": "Wi-Fi", "adapter_description": "Intel(R) Wi-Fi 6E AX210 160MHz", "state": "connected", "ssid": "TestNet"},
+        ), mock.patch.object(
+            network_diagnostics,
+            "collect_wlan_drivers_text",
+            return_value="Driver : Intel(R) Wi-Fi 6E AX210 160MHz\nRadio types supported : 802.11ax\n2.4 GHz\n5 GHz\n6 GHz\nWPA3-Personal\n",
+        ):
+            nic = setup_check.check_wifi_adapter()
+            self.assertTrue(nic["ok"])
+            self.assertTrue(nic["supports_wifi6"])
+            self.assertTrue(nic["supports_6ghz"])
+            self.assertEqual(nic["warnings"], [])
+
+        ts = setup_check.check_tshark_and_oui()
+        self.assertGreaterEqual(ts["builtin_oui_count"], 50)
+
 
 if __name__ == "__main__":
     unittest.main()

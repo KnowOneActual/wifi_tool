@@ -1,7 +1,7 @@
 # Wi-Fi Site Survey Toolkit (Windows 10/11)
 
 > [!CAUTION]
-> **Beta Software (`v2.1.0-beta`)** — Currently in field validation. Verify results before using as a sole production deliverable.
+> **Beta Software (`v2.1.1-beta`)** — Currently in field validation. Verify results before using as a sole production deliverable.
 > - [Report a Bug](https://github.com/KnowOneActual/wifi_tool/issues/new?template=bug_report.yml)
 > - [Request a Feature](https://github.com/KnowOneActual/wifi_tool/issues/new?template=feature_request.yml)
 > - [Contributing Guide](CONTRIBUTING.md)
@@ -11,7 +11,17 @@ A Windows command-line site survey and network diagnostics toolkit for field tec
 
 ---
 
-## Requirements
+## Quick Setup on a Field Tech Laptop
+
+Double-click **`0_Tech_Laptop_Setup.bat`** on any new or existing Windows 10/11 technician laptop before heading to a job site. It automatically:
+- Unblocks downloaded `.bat` / `.py` files (removes Windows SmartScreen `Zone.Identifier` prompts)
+- Checks for **Python 3.8+** (and installs Python 3.12 via `winget` + adds to `PATH` if missing)
+- Verifies **Wi-Fi adapter capabilities** (2.4 / 5 / 6 GHz, Wi-Fi 6 / 6E / 7, WPA3)
+- Verifies **Windows Location Services & Desktop App Location access** (opening `ms-settings:privacy-location` if blocked)
+- Checks optional **Wireshark / TShark + Npcap** packet capture support and runs the built-in self-test suite
+- Offers to create **Desktop shortcuts** for the Web Field Console and CLI Survey
+
+### Manual Requirements Reference
 
 1. **Windows 10 or 11** with a Wi-Fi adapter (Wi-Fi 6E/7 adapter required to scan 6 GHz channels).
 2. **Windows Location Services enabled** (required by Windows for `wlanapi.dll` and `netsh wlan` to expose BSSIDs):
@@ -65,6 +75,7 @@ Run **`START_SITE_SURVEY.bat`**. The script walks through four stages and writes
 
 | Script | Description |
 | :--- | :--- |
+| `0_Tech_Laptop_Setup.bat` | One-click tech laptop pre-flight checker & installer (Python 3.12 via `winget`, Windows Location permission check, optional Wireshark/TShark, self-tests, and Desktop shortcuts). |
 | `LAUNCH_WEB_UI.bat` | Starts the zero-dependency local browser Field Console (live signal meter, one-click rooms, inline edit/re-scan, Before vs. After diff). |
 | `1_Quick_Scan.bat` | Triggers a live `WlanScan` + `WlanGetNetworkBssList` and prints visible 2.4 / 5 / 6 GHz BSSIDs with true dBm, channel width, and `11k/v/r` flags. |
 | `2_Log_Waypoint.bat` | Logs a single waypoint scan and active link telemetry to `survey_log.csv`. |

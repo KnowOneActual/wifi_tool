@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [2.1.1-beta] - 2026-12-01
+
+### Added
+- **Field Tech Laptop Setup & Pre-Flight Checker (`0_Tech_Laptop_Setup.bat`, `setup_check.py`):** One-click Windows 10/11 onboarding and readiness tool that automatically removes downloaded file `Zone.Identifier` SmartScreen blocks, locates or installs Python 3.12 via `winget` (`PrependPath=1`), validates Wi-Fi adapter capabilities (`2.4 / 5 / 6 GHz`, `Wi-Fi 6 / 6E / 7`, `WPA3`), verifies Windows Location Services & Desktop App Location consent (probing both Registry `ConsentStore` and `wlanapi.dll`), checks optional Wireshark/TShark + Npcap capture readiness, runs the automated self-test suite, and creates optional Desktop shortcuts.
+- **Web UI Speedtest Results Table & Live Stage Feedback (`survey_web_ui.py`):** Added an inline **Cloudflare Speedtest, Bufferbloat & Split-Hop Ping Results** table in Tab 1, live stage progress updates in persistent toasts, action button lockouts to prevent duplicate queued runs, and client-side `AbortController` request timeouts.
+
+### Fixed
+- **Windows 11 `netsh wlan show drivers` Deadlock (`network_diagnostics.py`, `START_SITE_SURVEY.bat`, `survey_web_ui.py`):** Added `save_wlan_hardware_profile()` / `collect_wlan_drivers_text()` (`--save-hw-profile`) with a `2.0s` timeout and automatic `<20ms` Windows Registry driver fallback when `netsh wlan show drivers` hangs after printing `Interface name: Wi-Fi` on Windows 11 24H2.
+- **Cloudflare Speedtest IPv6 Blackhole, DNS & Trickle-Stream Stalls (`network_diagnostics.py`, `survey_scanner.py`):**
+  - Added Happy-Eyeballs edge IP pre-probing (`_probe_cloudflare_edge`) and daemon-threaded DNS resolution with hard timeouts so broken residential IPv6 routes and unresponsive DNS forwarders never stall speedtests.
+  - Replaced per-request `urlopen()` calls with pinned-IP HTTP/1.1 Keep-Alive connections (`_PinnedHTTPSConnection`), single-recv `read1()` download reads, `16 KB` deadline-checked upload slices (adaptive `64 KB` -> `256 KB`), and daemon worker threads with hard wall-clock phase budgets so congested links cannot hang `BufferedReader.read()`, `sendall()`, or `ThreadPoolExecutor.__exit__`.
+  - Added hard timeouts to all `ping`, `netsh`, `ipconfig`, `arp`, and reverse-DNS calls, plus flushed stage progress output in CLI speedtests.
+- **Web UI NIC Polling Contention During Speedtests (`survey_web_ui.py`):** Updated `/api/live` to return cached telemetry + `busy_stage` instead of triggering `netsh` / `wlanapi` scans while `_SURVEY_LOCK` is held by an active speedtest or waypoint capture.
+
+---
+
 ## [2.1.0-beta] - 2026-11-24
 
 ### Added

@@ -47,6 +47,13 @@ DEFAULT_JOBS_DIR = os.path.join(BASE_DIR, "Jobs")
 _SURVEY_LOCK = threading.Lock()
 _WALK_LOCK = threading.Lock()
 _ACTIVE_WALK = {"session": None, "job_id": ""}
+_ACTIVE_ACTION = {"action": "", "stage": ""}
+_LIVE_CACHE = {"wifi": {}, "best_5g": None, "bssid_count": 0}
+
+
+def _set_busy(action: str = "", stage: str = ""):
+    _ACTIVE_ACTION["action"] = action
+    _ACTIVE_ACTION["stage"] = stage
 
 
 def _safe_job_path(jobs_root: str, job_id: str) -> str:
@@ -230,16 +237,10 @@ def create_new_job(jobs_root: str, job_name: str, tech_name: str, target_ssid: s
     with open(os.path.join(job_folder, "job_meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
-    for fname, cmd in (
-        ("wlan_interfaces.txt", ["netsh", "wlan", "show", "interfaces"]),
-        ("wlan_drivers.txt", ["netsh", "wlan", "show", "drivers"]),
-    ):
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=10)
-            with open(os.path.join(job_folder, fname), "w", encoding="utf-8") as f:
-                f.write(proc.stdout)
-        except Exception:
-            pass
+    try:
+        nd.save_wlan_hardware_profile(job_folder)
+    except Exception:
+        pass
 
     try:
         nets = sc.run_netsh_scan(live_refresh=True)
@@ -706,9 +707,9 @@ UI_HTML = r"""<!DOCTYPE html>
       <h2>
         <span>Recorded Waypoints (Inline Edit / Re-Scan / Delete)</span>
         <div class="row">
-          <button class="sec" onclick="runAction('speedtest')">Run Baseline Speedtest</button>
-          <button class="sec" onclick="runAction('lan-sweep')">LAN Discovery Sweep</button>
-          <button class="sec" onclick="runAction('export-roaming')">Export Roaming Log</button>
+          <button class="sec" id="btnActSpeedtest" onclick="runAction('speedtest')">Run Baseline Speedtest</button>
+          <button class="sec" id="btnActLan" onclick="runAction('lan-sweep')">LAN Discovery Sweep</button>
+          <button class="sec" id="btnActRoam" onclick="runAction('export-roaming')">Export Roaming Log</button>
         </div>
       </h2>
       <div style="overflow-x:auto;">
@@ -728,6 +729,26 @@ UI_HTML = r"""<!DOCTYPE html>
           <tbody id="wpTableBody">
             <tr><td colspan="8" class="sub">Select or create a job above to begin logging waypoints.</td></tr>
           </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card hidden" id="speedtestCard">
+      <h2><span>Cloudflare Speedtest, Bufferbloat &amp; Split-Hop Ping Results</span></h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Location</th>
+              <th>Time</th>
+              <th>Download</th>
+              <th>Upload</th>
+              <th>Unloaded / Loaded Ping</th>
+              <th>Bufferbloat Grade</th>
+              <th>Gateway / WAN Hop</th>
+            </tr>
+          </thead>
+          <tbody id="speedtestTableBody"></tbody>
         </table>
       </div>
     </div>
@@ -888,13 +909,36 @@ let currentJobState = null;
 let selectedFloorplanId = "";
 let walkPollTimer = null;
 let allJobs = [];
+let actionInFlight = false;
 
-function toast(msg) {
+function toast(msg, sticky = false) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.style.display = "block";
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 3800);
+  if (!sticky) {
+    window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 4200);
+  }
+}
+
+function setActionButtonsDisabled(disabled, activeId = "", activeText = "") {
+  const map = {
+    btnActSpeedtest: "Run Baseline Speedtest",
+    btnActLan: "LAN Discovery Sweep",
+    btnActRoam: "Export Roaming Log",
+    btnTopRep: "Generate & Open PM Report",
+    btnCapture: "Capture Waypoint",
+  };
+  for (const [id, defLabel] of Object.entries(map)) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.disabled = disabled;
+    if (!disabled) {
+      btn.textContent = defLabel;
+    } else if (id === activeId && activeText) {
+      btn.textContent = activeText;
+    }
+  }
 }
 
 function esc(s) {
@@ -940,20 +984,38 @@ function toggleNewJobForm() {
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  const timeoutMs = opts.timeoutMs || 45000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const fetchOpts = { ...opts };
+  delete fetchOpts.timeoutMs;
+  try {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      signal: ctrl.signal,
+      ...fetchOpts,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  } catch (e) {
+    if (e && e.name === "AbortError") {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function pollLive(forceRefresh = false) {
   const btn = document.getElementById("btnForceScan");
   if (forceRefresh) { btn.disabled = true; btn.textContent = "Scanning..."; }
   try {
-    const d = await api(`/api/live${forceRefresh ? '?refresh=1' : ''}`);
+    const d = await api(`/api/live${forceRefresh ? '?refresh=1' : ''}`, { timeoutMs: forceRefresh ? 15000 : 8000 });
+    if (actionInFlight && d.busy_stage) {
+      toast(d.busy_stage, true);
+    }
     const w = d.wifi || {};
     const rssi = w.true_rssi_dbm;
     const rssiEl = document.getElementById("liveRssi");
@@ -963,17 +1025,19 @@ async function pollLive(forceRefresh = false) {
       const pct = Math.max(0, Math.min(100, Math.round(((rssi + 95) / 55) * 100)));
       barEl.style.width = `${pct}%`;
       barEl.style.background = rssi >= -65 ? "var(--good)" : (rssi >= -74 ? "var(--warn)" : "var(--bad)");
-    } else {
+    } else if (!d.busy_action) {
       rssiEl.textContent = "Disconnected";
       barEl.style.width = "0%";
     }
-    document.getElementById("liveSsid").textContent = w.ssid || "Disconnected";
-    document.getElementById("liveBssid").textContent = w.bssid ? `${w.bssid} (${w.band} Ch ${w.channel})` : "—";
-    document.getElementById("liveRate").textContent = w.tx_rate_mbps ? `${w.tx_rate_mbps} / ${w.rx_rate_mbps} Mbps` : "—";
+    if (w.ssid || !d.busy_action) {
+      document.getElementById("liveSsid").textContent = w.ssid || "Disconnected";
+      document.getElementById("liveBssid").textContent = w.bssid ? `${w.bssid} (${w.band} Ch ${w.channel})` : "—";
+      document.getElementById("liveRate").textContent = w.tx_rate_mbps ? `${w.tx_rate_mbps} / ${w.rx_rate_mbps} Mbps` : "—";
+    }
     if (d.best_5g) {
       const b = d.best_5g;
       document.getElementById("liveBest").textContent = `${b.ssid} (${b.signal_dbm} dBm, Ch ${b.channel}${b.channel_width_mhz ? ' @' + b.channel_width_mhz + 'M' : ''})`;
-    } else {
+    } else if (!d.busy_action) {
       document.getElementById("liveBest").textContent = "—";
     }
     if (!document.getElementById("njSsid").value && w.ssid) {
@@ -1057,6 +1121,7 @@ function renderJobState(st) {
 
   document.getElementById("activeJobStats").textContent =
     `${st.waypoints.length} waypoints • ${st.ap_count} target APs • ${st.lan_count} LAN hosts` +
+    ((st.speedtests && st.speedtests.length) ? ` • ${st.speedtests.length} speedtest(s)` : "") +
     (st.floorplans.length ? ` • ${st.floorplans.length} floorplan(s)` : "") +
     (st.walk_tests.length ? ` • ${st.walk_tests.length} walk(s)` : "");
 
@@ -1094,6 +1159,36 @@ function renderJobState(st) {
         </td>
       </tr>`;
     }).join("");
+  }
+
+  // Render Speedtest Results Table
+  const stCard = document.getElementById("speedtestCard");
+  const stBody = document.getElementById("speedtestTableBody");
+  if (st.speedtests && st.speedtests.length) {
+    stCard.classList.remove("hidden");
+    stBody.innerHTML = st.speedtests.map(entry => {
+      const sp = entry.speedtest || {};
+      const hop = entry.split_hop_ping || {};
+      const gw = hop.gateway || {};
+      const wan = hop.wan || {};
+      const ts = String(entry.timestamp || "");
+      const tShort = ts.length >= 19 ? ts.slice(11, 19) : ts;
+      const ok = sp.status === "success";
+      const grade = String(sp.bufferbloat_grade || "N/A");
+      const gCls = grade.startsWith("A") ? "b-good" : (grade.startsWith("B") ? "b-warn" : "b-bad");
+      return `<tr>
+        <td><strong>${esc(entry.waypoint || "Baseline")}</strong><br><span class="sub">Colo: ${esc(sp.colo || "—")}</span></td>
+        <td class="sub">${esc(tShort)}</td>
+        <td>${ok ? `<strong>${esc(sp.download_mbps)} Mbps</strong>` : `<span class="badge b-bad">Failed</span>`}</td>
+        <td>${ok ? `<strong>${esc(sp.upload_mbps)} Mbps</strong>` : `<span class="sub">${esc(sp.error || "—")}</span>`}</td>
+        <td>${ok ? `Unloaded: ${esc(sp.unloaded_ping_ms ?? "—")} ms<br><span class="sub">DL ${esc(sp.loaded_dl_ping_ms ?? "—")}ms • UL ${esc(sp.loaded_ul_ping_ms ?? "—")}ms</span>` : `<span class="sub">—</span>`}</td>
+        <td>${ok ? `<span class="badge ${gCls}">${esc(grade)}</span>` : `<span class="sub">—</span>`}</td>
+        <td class="sub">GW: ${gw.avg_ms ?? "—"} ms (${gw.loss_pct ?? 0}% loss)<br>WAN: ${wan.avg_ms ?? "—"} ms (${wan.loss_pct ?? 0}% loss)</td>
+      </tr>`;
+    }).join("");
+  } else {
+    stCard.classList.add("hidden");
+    stBody.innerHTML = "";
   }
 
   // Update Floorplan tab controls
@@ -1494,17 +1589,21 @@ async function saveJobMeta() {
 }
 
 async function captureWaypoint() {
+  if (actionInFlight) return;
   if (!currentJobId) { toast("Create or select a job first."); return; }
   const wp = document.getElementById("wpInput").value.trim();
   if (!wp) { toast("Enter or click a room name first."); return; }
-  const btn = document.getElementById("btnCapture");
-  btn.disabled = true; btn.textContent = "Scanning & Pinging...";
+  const runSt = document.getElementById("wpSpeedtest").checked || wp.endsWith("*");
+  actionInFlight = true;
+  setActionButtonsDisabled(true, "btnCapture", runSt ? "Scanning + Speedtest..." : "Scanning & Pinging...");
+  toast(runSt ? `Scanning '${wp}' + running Cloudflare Speedtest...` : `Scanning & pinging at '${wp}'...`, true);
   try {
     const st = await api(`/api/jobs/${encodeURIComponent(currentJobId)}/waypoints`, {
       method: "POST",
+      timeoutMs: runSt ? 60000 : 30000,
       body: JSON.stringify({
         waypoint: wp,
-        run_speedtest: document.getElementById("wpSpeedtest").checked,
+        run_speedtest: runSt,
       })
     });
     renderJobState(st);
@@ -1514,7 +1613,8 @@ async function captureWaypoint() {
   } catch (e) {
     toast("Capture error: " + e.message);
   } finally {
-    btn.disabled = false; btn.textContent = "Capture Waypoint";
+    actionInFlight = false;
+    setActionButtonsDisabled(false);
   }
 }
 
@@ -1562,17 +1662,33 @@ async function rescanWaypoint(batchIdx) {
 }
 
 async function runAction(action) {
+  if (actionInFlight) return;
   if (!currentJobId) { toast("Select a job first."); return; }
-  toast(`Running ${action}... please wait.`);
+  const btnMap = {
+    "speedtest": ["btnActSpeedtest", "Running Speedtest..."],
+    "lan-sweep": ["btnActLan", "Sweeping LAN..."],
+    "export-roaming": ["btnActRoam", "Exporting..."],
+    "generate-report": ["btnTopRep", "Generating..."],
+  };
+  const [btnId, busyText] = btnMap[action] || ["", ""];
+  actionInFlight = true;
+  setActionButtonsDisabled(true, btnId, busyText);
+  toast(`Running ${action}... please wait.`, true);
   try {
     const res = await api(`/api/jobs/${encodeURIComponent(currentJobId)}/actions/${action}`, {
       method: "POST",
+      timeoutMs: 60000,
       body: JSON.stringify({}),
     });
     if (res.state) renderJobState(res.state);
     if (res.report_url) window.open(res.report_url, "_blank");
     toast(res.message || `${action} complete!`);
-  } catch (e) { toast(`${action} failed: ` + e.message); }
+  } catch (e) {
+    toast(`${action} failed: ` + e.message);
+  } finally {
+    actionInFlight = false;
+    setActionButtonsDisabled(false);
+  }
 }
 
 async function runComparison() {
@@ -1685,11 +1801,30 @@ def create_server(jobs_root: str = DEFAULT_JOBS_DIR, host: str = "127.0.0.1", po
 
                 if path == "/api/live":
                     refresh = qs.get("refresh", ["0"])[0] == "1"
+                    if _SURVEY_LOCK.locked() and not refresh:
+                        # Avoid contending for the Wi-Fi NIC or spiking ping jitter during an active speedtest/scan
+                        self._send_json(200, {
+                            "wifi": _LIVE_CACHE["wifi"],
+                            "best_5g": _LIVE_CACHE["best_5g"],
+                            "bssid_count": _LIVE_CACHE["bssid_count"],
+                            "busy_action": _ACTIVE_ACTION["action"],
+                            "busy_stage": _ACTIVE_ACTION["stage"],
+                        })
+                        return
                     wifi = nd.get_active_wifi_interface()
                     nets = sc.run_native_wlan_scan(live_refresh=refresh)
                     nets_5 = [n for n in nets if "5" in n.get("band", "") or "6" in n.get("band", "")]
                     best_5g = max(nets_5, key=lambda x: x.get("signal_dbm", -100)) if nets_5 else None
-                    self._send_json(200, {"wifi": wifi, "best_5g": best_5g, "bssid_count": len(nets)})
+                    _LIVE_CACHE["wifi"] = wifi
+                    _LIVE_CACHE["best_5g"] = best_5g
+                    _LIVE_CACHE["bssid_count"] = len(nets)
+                    self._send_json(200, {
+                        "wifi": wifi,
+                        "best_5g": best_5g,
+                        "bssid_count": len(nets),
+                        "busy_action": _ACTIVE_ACTION["action"],
+                        "busy_stage": _ACTIVE_ACTION["stage"],
+                    })
                     return
 
                 if path == "/api/walk/status":
@@ -1850,13 +1985,18 @@ def create_server(jobs_root: str = DEFAULT_JOBS_DIR, host: str = "127.0.0.1", po
                         raise ValueError("Waypoint name is required")
                     run_st = bool(body.get("run_speedtest", False))
                     with _SURVEY_LOCK:
-                        sc.record_waypoint(
-                            wp_name,
-                            target_ssid=None,
-                            log_file=os.path.join(job_folder, "survey_waypoints.csv"),
-                            run_speedtest=run_st,
-                        )
-                        st = get_job_state(jobs_root, job_id)
+                        try:
+                            _set_busy("waypoint", f"Scanning RF & ping at '{wp_name}'...")
+                            sc.record_waypoint(
+                                wp_name,
+                                target_ssid=None,
+                                log_file=os.path.join(job_folder, "survey_waypoints.csv"),
+                                run_speedtest=run_st,
+                                progress_cb=lambda msg: _set_busy("waypoint", f"Speedtest ({wp_name}): {msg}"),
+                            )
+                            st = get_job_state(jobs_root, job_id)
+                        finally:
+                            _set_busy("", "")
                     self._send_json(201, st)
                     return
 
@@ -1901,45 +2041,54 @@ def create_server(jobs_root: str = DEFAULT_JOBS_DIR, host: str = "127.0.0.1", po
                     action = m_act.group(2)
                     job_folder = _safe_job_path(jobs_root, job_id)
                     with _SURVEY_LOCK:
-                        if action == "speedtest":
-                            wifi = nd.get_active_wifi_interface()
-                            hop = nd.run_split_hop_diagnostics(wifi.get("gateway"))
-                            st_res = nd.run_cloudflare_speedtest()
-                            st_path = os.path.join(job_folder, "speedtest_results.json")
-                            existing = gjs.load_json_safe(st_path)
-                            existing.append({
-                                "waypoint": "Baseline",
-                                "timestamp": datetime.now().isoformat(),
-                                "wifi_interface": wifi,
-                                "split_hop_ping": hop,
-                                "speedtest": st_res,
-                            })
-                            with open(st_path, "w", encoding="utf-8") as sf:
-                                json.dump(existing, sf, indent=2)
-                            if st_res.get("status") == "success":
-                                msg = f"Speedtest: {st_res.get('download_mbps')} / {st_res.get('upload_mbps')} Mbps ({st_res.get('bufferbloat_grade')})"
-                            else:
-                                msg = f"Split-hop ping saved, but Cloudflare speedtest failed: {st_res.get('error') or 'unreachable'}"
-                            self._send_json(200, {"message": msg, "state": get_job_state(jobs_root, job_id)})
-                            return
-                        if action == "lan-sweep":
-                            devs = nd.run_lan_discovery(job_folder)
-                            self._send_json(200, {"message": f"Discovered {len(devs)} active LAN hosts.", "state": get_job_state(jobs_root, job_id)})
-                            return
-                        if action == "export-roaming":
-                            proc = subprocess.run(
-                                ["wevtutil", "qe", "Microsoft-Windows-WLAN-AutoConfig/Operational", "/c:60", "/rd:true", "/f:text"],
-                                capture_output=True, text=True, errors="replace", timeout=15
-                            )
-                            with open(os.path.join(job_folder, "wlan_roaming_events.txt"), "w", encoding="utf-8") as rf:
-                                rf.write(proc.stdout)
-                            self._send_json(200, {"message": "Exported Windows WLAN roaming log.", "state": get_job_state(jobs_root, job_id)})
-                            return
-                        if action == "generate-report":
-                            gjs.generate_summary(job_folder)
-                            url = f"/jobs/{urllib.parse.quote(job_id)}/PM_SITE_SURVEY_REPORT.html"
-                            self._send_json(200, {"message": "Generated Engineering & PM reports.", "report_url": url, "state": get_job_state(jobs_root, job_id)})
-                            return
+                        try:
+                            if action == "speedtest":
+                                _set_busy("speedtest", "Measuring Gateway vs. WAN split-hop ping...")
+                                wifi = nd.get_active_wifi_interface()
+                                hop = nd.run_split_hop_diagnostics(wifi.get("gateway"))
+                                st_res = nd.run_cloudflare_speedtest(
+                                    progress_cb=lambda msg: _set_busy("speedtest", f"Speedtest: {msg}")
+                                )
+                                st_path = os.path.join(job_folder, "speedtest_results.json")
+                                existing = gjs.load_json_safe(st_path)
+                                existing.append({
+                                    "waypoint": "Baseline",
+                                    "timestamp": datetime.now().isoformat(),
+                                    "wifi_interface": wifi,
+                                    "split_hop_ping": hop,
+                                    "speedtest": st_res,
+                                })
+                                with open(st_path, "w", encoding="utf-8") as sf:
+                                    json.dump(existing, sf, indent=2)
+                                if st_res.get("status") == "success":
+                                    msg = f"Speedtest: {st_res.get('download_mbps')} / {st_res.get('upload_mbps')} Mbps ({st_res.get('bufferbloat_grade')})"
+                                else:
+                                    msg = f"Split-hop ping saved, but Cloudflare speedtest failed: {st_res.get('error') or 'unreachable'}"
+                                self._send_json(200, {"message": msg, "state": get_job_state(jobs_root, job_id)})
+                                return
+                            if action == "lan-sweep":
+                                _set_busy("lan-sweep", "Running parallel LAN subnet sweep & OUI discovery...")
+                                devs = nd.run_lan_discovery(job_folder)
+                                self._send_json(200, {"message": f"Discovered {len(devs)} active LAN hosts.", "state": get_job_state(jobs_root, job_id)})
+                                return
+                            if action == "export-roaming":
+                                _set_busy("export-roaming", "Exporting Windows 802.11 roaming log...")
+                                proc = subprocess.run(
+                                    ["wevtutil", "qe", "Microsoft-Windows-WLAN-AutoConfig/Operational", "/c:60", "/rd:true", "/f:text"],
+                                    capture_output=True, text=True, errors="replace", timeout=15
+                                )
+                                with open(os.path.join(job_folder, "wlan_roaming_events.txt"), "w", encoding="utf-8") as rf:
+                                    rf.write(proc.stdout)
+                                self._send_json(200, {"message": "Exported Windows WLAN roaming log.", "state": get_job_state(jobs_root, job_id)})
+                                return
+                            if action == "generate-report":
+                                _set_busy("generate-report", "Generating Engineering & PM HTML reports...")
+                                gjs.generate_summary(job_folder)
+                                url = f"/jobs/{urllib.parse.quote(job_id)}/PM_SITE_SURVEY_REPORT.html"
+                                self._send_json(200, {"message": "Generated Engineering & PM reports.", "report_url": url, "state": get_job_state(jobs_root, job_id)})
+                                return
+                        finally:
+                            _set_busy("", "")
                     self._send_json(400, {"error": f"Unknown action: {action}"})
                     return
 
